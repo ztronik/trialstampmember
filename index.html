@@ -1,0 +1,1503 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Z-TRONIK - Cek Stempel Member</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <style>
+        * { box-sizing: border-box; }
+        html, body { max-width: 480px; margin: 0 auto; overflow-x: hidden; }
+        .loader {
+            border: 3px solid rgba(255,255,255,0.1);
+            border-bottom-color: #22c55e;
+            border-radius: 50%;
+            display: inline-block;
+            box-sizing: border-box;
+            animation: rotation 1s linear infinite;
+        }
+        @keyframes rotation {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        #app { min-height: 100svh; }
+    </style>
+</head>
+<body class="bg-slate-900 text-slate-100 font-sans min-h-screen flex flex-col">
+
+    <div id="app" class="flex-1 flex flex-col"></div>
+
+    <div id="loadingOverlay" class="fixed inset-0 bg-slate-900/85 z-50 hidden flex-col items-center justify-center">
+        <span class="loader w-12 h-12 mb-4"></span>
+        <p class="text-green-400 font-medium animate-pulse">Memproses data...</p>
+    </div>
+
+    <!-- Modal Konfirmasi Global -->
+    <div id="confirmModal" class="fixed inset-0 bg-black/70 z-50 hidden flex-col items-center justify-center p-6">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-6 w-full max-w-sm shadow-2xl">
+            <h3 id="confirmTitle" class="text-base font-bold text-white mb-2"></h3>
+            <p id="confirmMessage" class="text-sm text-slate-400 mb-6"></p>
+            <div class="flex gap-3">
+                <button id="confirmNo" class="flex-1 py-2.5 bg-slate-700 hover:bg-slate-600 text-white rounded-xl font-semibold text-sm transition-colors">Tidak</button>
+                <button id="confirmYes" class="flex-1 py-2.5 bg-green-600 hover:bg-green-500 text-white rounded-xl font-semibold text-sm transition-colors">Ya, Lanjutkan</button>
+            </div>
+        </div>
+    </div>
+
+<script>
+    const GAS_URL = "https://script.google.com/macros/s/AKfycbx74sfW5uFUKO_S7Eh8gfTKl0KgC_iUbyVB9pHZRvUc8fyqu_uDzauKoyQeLOMDr4dn/exec";
+
+    // ===================== STATE =====================
+    let state = {
+        users: [],
+        currentUser: null,
+        loginInput: '',
+        showPassword: false,
+        errorMsg: '',
+        isLoading: false,
+        maxStamps: 20,
+        activeMenu: 'stamps',
+        rewards: [
+            { id: 1, stamps: 5,  label: 'Diskon 5%',       icon: 'tag' },
+            { id: 2, stamps: 10, label: 'Diskon 10%',      icon: 'percent' },
+            { id: 3, stamps: 20, label: 'Servis Gratis',   icon: 'wrench' },
+            { id: 4, stamps: 30, label: 'Hadiah Spesial',  icon: 'gift' }
+        ],
+        memberRewardSearch: '',
+        memberRewardSort: 'default',
+        memberFaqOpen: null,
+        memberFaqPage: 0,
+    };
+
+    // ===================== UTILITIES =====================
+    function normalizePhone(val) {
+        if (!val) return '';
+        let digits = val.toString().replace(/\D/g, '');
+        if (digits.length > 0 && !digits.startsWith('0')) digits = '0' + digits;
+        return digits.slice(0, 14);
+    }
+
+    function showLoading(show) {
+        // Jangan tampilkan loading overlay saat init awal (sebelum render pertama)
+        if (!state._appReady) return;
+        document.getElementById('loadingOverlay').style.display = show ? 'flex' : 'none';
+    }
+
+    function showConfirm(title, message, onYes, onNo) {
+        const modal = document.getElementById('confirmModal');
+        document.getElementById('confirmTitle').textContent = title;
+        document.getElementById('confirmMessage').textContent = message;
+        modal.style.display = 'flex';
+        document.getElementById('confirmYes').onclick = () => { modal.style.display = 'none'; onYes && onYes(); };
+        document.getElementById('confirmNo').onclick = () => { modal.style.display = 'none'; onNo && onNo(); };
+    }
+
+    function showNotif(message) {
+        // Gunakan confirmModal sebagai notif sukses (hanya tombol OK)
+        const modal = document.getElementById('confirmModal');
+        document.getElementById('confirmTitle').textContent = '✅ Berhasil';
+        document.getElementById('confirmMessage').textContent = message;
+        modal.style.display = 'flex';
+        const btnNo = document.getElementById('confirmNo');
+        const btnYes = document.getElementById('confirmYes');
+        const prevNoDisplay = btnNo.style.display;
+        btnNo.style.display = 'none';
+        btnYes.textContent = 'OK';
+        btnYes.onclick = () => {
+            modal.style.display = 'none';
+            btnNo.style.display = prevNoDisplay;
+            btnYes.textContent = 'Ya';
+        };
+    }
+
+    // ===================== SESSION PERSISTENCE =====================
+    const SESSION_KEY = 'ztronik_member_session';
+
+    function saveSession() {
+        try {
+            if (state.currentUser) {
+                localStorage.setItem(SESSION_KEY, JSON.stringify({ userId: state.currentUser.id, activeMenu: state.activeMenu }));
+            } else {
+                localStorage.removeItem(SESSION_KEY);
+            }
+        } catch(e) {}
+    }
+
+    function clearSession() {
+        try { localStorage.removeItem(SESSION_KEY); } catch(e) {}
+    }
+
+    function restoreSession() {
+        try {
+            const raw = localStorage.getItem(SESSION_KEY);
+            if (raw) {
+                const m = JSON.parse(raw);
+                state._pendingMemberId   = m.userId;
+                state._pendingMemberMenu = m.activeMenu || 'stamps';
+            }
+        } catch(e) {}
+    }
+
+    function now() {
+        return new Date().toLocaleDateString('id-ID', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+
+    function pruneOldHistory() {
+        const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+        state.users.forEach(u => {
+            if (u.history) u.history = u.history.filter(h => !h.ts || h.ts >= cutoff);
+        });
+    }
+
+    // ===================== API =====================
+    // Aksi yang boleh sukses=false tanpa alert (ditangani oleh pemanggil)
+    const SILENT_ACTIONS = ['loginMember'];
+
+    async function apiCall(action, payload = {}) {
+        if (!GAS_URL || GAS_URL.trim() === "") return mockApiCall(action, payload);
+        try {
+            showLoading(true);
+            const response = await fetch(GAS_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({ action, ...payload })
+            });
+            const data = await response.json();
+            showLoading(false);
+            // Untuk aksi silent, kembalikan data apa adanya meski sukses=false
+            if (!data.success && !SILENT_ACTIONS.includes(action)) throw new Error(data.message);
+            return data;
+        } catch (error) {
+            showLoading(false);
+            if (!SILENT_ACTIONS.includes(action)) {
+                console.error("API Error:", error);
+                alert("Terjadi kesalahan koneksi/sistem: " + error.message);
+            }
+            return { success: false, message: error.message };
+        }
+    }
+
+    async function mockApiCall(action, payload) {
+        return new Promise((resolve) => {
+            showLoading(true);
+            setTimeout(() => {
+                showLoading(false);
+                if (action === 'getUsers') {
+                    resolve({ success: true, users: state.users });
+                } else if (action === 'getRewards') {
+                    resolve({ success: true, rewards: state.rewards });
+                } else if (action === 'getSettings') {
+                    resolve({ success: true, settings: { max_stamps: state.maxStamps.toString() } });
+                } else if (action === 'updateStamps') {
+                    const u = state.users.find(u => u.id == payload.id);
+                    if (u) {
+                        u.stamps = Math.max(0, u.stamps + payload.change);
+                        if (!u.history) u.history = [];
+                        u.history.push({ date: now(), ts: Date.now(), change: payload.change, total: u.stamps, note: payload.note || '' });
+                        pruneOldHistory();
+                    }
+                    resolve({ success: true });
+                } else if (action === 'loginMember') {
+                    const inputVal = payload.input ? payload.input.toString() : '';
+                    const withZero = inputVal.startsWith('0') ? inputVal : '0' + inputVal;
+                    // Cari di users biasa
+                    let found = state.users.find(u => {
+                        const p = (u.phone || '').replace(/\D/g,'');
+                        const pz = p.startsWith('0') ? p : '0'+p;
+                        return pz === withZero || p === inputVal || u.id === inputVal;
+                    });
+                    if (found) { resolve({ success: true, user: found }); return; }
+                    // Cari di trial members
+                    if (state._mockTrialClients) {
+                        for (const tc of state._mockTrialClients) {
+                            const tm = tc.members.find(m => {
+                                const p = (m.phone||'').replace(/\D/g,'');
+                                const pz = p.startsWith('0') ? p : '0'+p;
+                                return pz === withZero || p === inputVal || m.id === inputVal;
+                            });
+                            if (tm) { resolve({ success: true, user: { ...tm, isTrial: true, clientId: tc.id } }); return; }
+                        }
+                    }
+                    resolve({ success: false, message: 'Member tidak ditemukan.' });
+                } else {
+                    resolve({ success: false, message: 'Aksi tidak dikenali' });
+                }
+            }, 400);
+        });
+    }
+
+    // ===================== ACTIONS - LOGIN =====================
+    window.handleLoginInput = (val, el) => {
+        // Hanya simpan ke state, jangan paksa update el.value
+        // agar tidak mengganggu cursor/posisi ketik user
+        const clean = val.replace(/\D/g, '').slice(0, 14);
+        state.loginInput = clean;
+        // Update el.value HANYA jika berbeda untuk handle paste non-digit
+        if (el && el.value !== clean) {
+            el.value = clean;
+            // Pindahkan cursor ke akhir
+            try { el.setSelectionRange(clean.length, clean.length); } catch(e) {}
+        }
+    };
+    window.toggleShowPassword = () => { state.showPassword = !state.showPassword; render(); };
+
+    window.handleLogin = async (e) => {
+        e.preventDefault();
+        state.errorMsg = '';
+        const raw = state.loginInput.trim();
+        if (!raw) { state.errorMsg = 'Masukkan nomor handphone atau ID member!'; render(); return; }
+
+        // Kirim langsung ke backend — backend sudah handle semua variasi (dengan/tanpa 0)
+        const result = await apiCall('loginMember', { input: raw });
+        let user = (result.success && result.user) ? result.user : null;
+
+        if (!user) {
+            state.errorMsg = 'Member tidak ditemukan! Periksa nomor HP atau ID Anda.';
+            render();
+            return;
+        }
+
+        // Sync user ke local list
+        const idx = state.users.findIndex(u => u.id === user.id);
+        if (idx >= 0) state.users[idx] = user;
+        else state.users.push(user);
+
+        // Tampilkan loading personal
+        const overlay = document.getElementById('loadingOverlay');
+        const loadingText = overlay ? overlay.querySelector('p') : null;
+        if (loadingText) loadingText.textContent = `Halo, ${user.name}! Sedang memuat data...`;
+        if (overlay) { overlay.style.display = 'flex'; overlay.classList.remove('hidden'); }
+        await new Promise(res => setTimeout(res, 1200));
+        if (overlay) overlay.style.display = 'none';
+        if (loadingText) loadingText.textContent = 'Memproses data...';
+
+        state.currentUser = user;
+        state.loginInput  = '';
+        state.errorMsg    = '';
+        state.activeMenu  = 'stamps';
+        saveSession();
+        render();
+    };
+
+    window.handleLogout = () => {
+        showConfirm('Konfirmasi Keluar', 'Apakah Anda yakin ingin keluar?', () => {
+            clearSession();
+            state.currentUser = null;
+            state.loginInput  = '';
+            state.errorMsg    = '';
+            render();
+        });
+    };
+
+    // ===================== ACTIONS - MEMBER =====================
+    window.setActiveMenu = (menu) => { state.activeMenu = menu; saveSession(); render(); };
+
+    window.handleMemberRewardSearch = (val) => { state.memberRewardSearch = val; render(); };
+    window.handleMemberRewardSort   = (val) => { state.memberRewardSort   = val; render(); };
+    window.toggleMemberFaq = (id) => { state.memberFaqOpen = state.memberFaqOpen === id ? null : id; render(); };
+    window.memberFaqNext = () => { state.memberFaqPage++; state.memberFaqOpen = null; render(); };
+    window.memberFaqPrev = () => { if (state.memberFaqPage > 0) { state.memberFaqPage--; state.memberFaqOpen = null; render(); } };
+
+    window.memberRedeemReward = (rewardId) => {
+        const user   = state.currentUser;
+        const reward = state.rewards.find(r => r.id == rewardId);
+        if (!user || !reward) return;
+        if (user.stamps < reward.stamps) { alert('Stempel tidak mencukupi!'); return; }
+        const sisa = user.stamps - reward.stamps;
+        showConfirm('Tukar Reward',
+            `Tukar "${reward.label}" dengan ${reward.stamps} ✦ stempel? Sisa stempel Anda: ${sisa} ✦`,
+            async () => {
+                const result = await apiCall('updateStamps', { id: user.id, change: -reward.stamps, note: `Redeem: ${reward.label}` });
+                if (result.success) {
+                    user.stamps = Math.max(0, user.stamps - reward.stamps);
+                    if (!user.history) user.history = [];
+                    user.history.push({ date: now(), ts: Date.now(), change: -reward.stamps, total: user.stamps, note: `Redeem: ${reward.label}` });
+                    pruneOldHistory();
+                    state.currentUser = user;
+                    saveSession();
+                    showNotif(`Reward "${reward.label}" berhasil ditukar! Sisa stempel: ${user.stamps} ✦`);
+                    render();
+                } else {
+                    alert(result.message || 'Gagal menukar reward.');
+                }
+            }
+        );
+    };
+
+    // ===================== ACTIONS - ADMIN =====================
+    window.setAdminMenu = (menu) => {
+        if (state.showQrScanner) { stopQrStream(); state.showQrScanner = false; }
+        state.activeAdminMenu = menu;
+        state.adminMemberPage = 0;
+        state.adminHistoryPage = 0;
+        saveSession();
+        render();
+    };
+
+    window.handleAdminMemberSearch = (val) => { state.adminMemberSearch = val; state.adminMemberPage = 0; render(); };
+    window.handleAdminHistorySearch = (val) => { state.adminHistorySearch = val; state.adminHistoryPage = 0; render(); };
+    window.handleAdminMemberSort = (val) => { state.adminMemberSort = val; state.adminMemberPage = 0; render(); };
+    window.handleAdminHistorySort = (val) => { state.adminHistorySort = val; state.adminHistoryPage = 0; render(); };
+
+    window.adminNextPage = (list) => { state[list + 'Page']++; render(); };
+    window.adminPrevPage = (list) => { if (state[list + 'Page'] > 0) state[list + 'Page']--; render(); };
+    window.stampMemberNextPage = () => { state.stampMemberPage++; render(); };
+    window.stampMemberPrevPage = () => { if (state.stampMemberPage > 0) state.stampMemberPage--; render(); };
+    window.rewardNextPage = () => { state.rewardPage++; render(); };
+    window.rewardPrevPage = () => { if (state.rewardPage > 0) state.rewardPage--; render(); };
+
+    // Add Member
+    window.toggleAddMember = () => { state.showAddMember = !state.showAddMember; state.newMemberName = ''; state.newMemberAddress = ''; state.newMemberPhone = ''; render(); };
+    window.handleNewMemberName = (val) => { state.newMemberName = val; };
+    window.handleNewMemberAddress = (val) => { state.newMemberAddress = val; };
+    window.handleNewMemberPhone = (val, el) => {
+        const clean = val.replace(/\D/g, '').slice(0, 13);
+        state.newMemberPhone = clean;
+        if (el && el.value !== clean) el.value = clean;
+    };
+
+    window.handleAddMember = async (e) => {
+        e.preventDefault();
+        if (!state.newMemberName.trim()) { alert('Nama harus diisi!'); return; }
+        if (!state.newMemberPhone.trim() || state.newMemberPhone.length < 10) { alert('Nomor HP harus diisi minimal 10 digit angka!'); return; }
+        const result = await apiCall('addMember', { name: state.newMemberName, address: state.newMemberAddress, phone: state.newMemberPhone });
+        if (result.success) {
+            if (result.user) state.users.push(result.user);
+            state.newMemberName = ''; state.newMemberAddress = ''; state.newMemberPhone = '';
+            state.showAddMember = false;
+            render();
+        } else { alert(result.message); }
+    };
+
+    // Edit Member
+    window.startEditMember = (id) => {
+        const u = state.users.find(u => u.id == id);
+        if (u) state.editMember = { id: u.id, name: u.name, address: u.address || '', phone: u.phone };
+        render();
+    };
+    window.cancelEditMember = () => { state.editMember = null; render(); };
+    window.handleEditName = (val) => { if (state.editMember) state.editMember.name = val; };
+    window.handleEditAddress = (val) => { if (state.editMember) state.editMember.address = val; };
+    window.handleEditPhone = (val, el) => {
+        if (state.editMember) {
+            const clean = val.replace(/\D/g, '').slice(0, 13);
+            state.editMember.phone = clean;
+            if (el && el.value !== clean) el.value = clean;
+        }
+    };
+
+    window.saveEditMember = async (e) => {
+        e.preventDefault();
+        const em = state.editMember;
+        if (!em) return;
+        if (!em.name.trim()) { alert('Nama tidak boleh kosong!'); return; }
+        if (!em.phone.trim() || em.phone.length < 10) { alert('Nomor HP harus minimal 10 digit angka!'); return; }
+        const result = await apiCall('editMember', { id: em.id, name: em.name, address: em.address, phone: em.phone });
+        if (result.success) {
+            const u = state.users.find(u => u.id == em.id);
+            if (u) { u.name = em.name; u.address = em.address; u.phone = em.phone; }
+            state.editMember = null;
+            render();
+        } else { alert(result.message); }
+    };
+
+    // ===================== RENDER LOGIN =====================
+    function renderLoginView() {
+        return `
+        <div class="flex-1 flex flex-col min-h-screen bg-slate-900">
+            <div class="flex-1 flex flex-col items-center justify-center p-5">
+                <div class="w-full">
+                    <div class="text-center mb-10">
+                        <div class="flex items-center justify-center gap-2 mb-4">
+                            <h1 class="text-3xl font-black text-green-400">Z-TRONIK</h1>
+                        </div>
+                        <p class="text-slate-400 text-sm">Sistem Loyalitas Pelanggan</p>
+                    </div>
+
+                    <form onsubmit="handleLogin(event)" autocomplete="off" class="bg-slate-800 p-5 rounded-2xl border border-slate-700 shadow-xl">
+                        <label class="block text-sm font-medium text-slate-300 mb-2">
+                            <i data-lucide="phone" class="w-4 h-4 inline mr-1"></i>Nomor HP atau ID Member
+                        </label>
+                        <input type="text" inputmode="numeric" placeholder="Contoh: 08123456789 atau ID member"
+                            class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-3 text-white mb-5 focus:ring-2 focus:ring-green-500 focus:outline-none placeholder-slate-500"
+                            value="${state.loginInput}" oninput="handleLoginInput(this.value, this)" maxlength="14" autocomplete="off" />
+                        <button type="submit" class="w-full bg-green-600 hover:bg-green-500 py-3 rounded-xl font-bold text-white transition-all shadow">
+                            Cek Stempel Saya
+                        </button>
+                    </form>
+
+                    ${state.errorMsg ? `
+                    <div class="mt-4 bg-red-900/40 border border-red-700 rounded-xl p-4 flex items-start gap-3">
+                        <i data-lucide="alert-circle" class="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5"></i>
+                        <p class="text-red-300 text-sm">${state.errorMsg}</p>
+                    </div>` : ''}
+
+                    <div class="mt-5 bg-green-900/30 border border-green-800 rounded-xl p-4 text-sm text-green-300">
+                        <p><i data-lucide="info" class="w-4 h-4 inline mr-1"></i><strong>Member:</strong> Masukkan nomor HP atau ID member untuk cek stempel Anda.</p>
+                    </div>
+                </div>
+            </div>
+            ${copyrightHTML()}
+        </div>`;
+    }
+
+    // ===================== RENDER MEMBER =====================
+    function renderMemberView() {
+        const user = state.currentUser;
+        const maxStamps = user.maxStamps || state.maxStamps;
+        const currentProgress = user.stamps % maxStamps;
+        const completedCards = Math.floor(user.stamps / maxStamps);
+        const menu = state.activeMenu || 'stamps';
+
+        let stampGridHTML = '';
+        for (let i = 0; i < maxStamps; i++) {
+            const showStamp = i < currentProgress;
+            if (showStamp) {
+                stampGridHTML += `
+                <div class="aspect-square rounded-full flex items-center justify-center transition-all duration-300 bg-gradient-to-br from-emerald-400 to-green-600 border-2 border-green-400 shadow-md shadow-green-400/40">
+                    <svg viewBox="0 0 24 24" class="w-5 h-5" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <!-- Pita vertikal -->
+                        <rect x="10.5" y="5" width="3" height="14" rx="1" fill="#fde047" opacity="0.95"/>
+                        <!-- Kotak hadiah bawah -->
+                        <rect x="3" y="11" width="18" height="8" rx="2" fill="#f97316"/>
+                        <rect x="3" y="11" width="18" height="8" rx="2" fill="url(#gbox)" opacity="0.6"/>
+                        <!-- Tutup hadiah atas -->
+                        <rect x="2" y="8" width="20" height="4" rx="1.5" fill="#fb923c"/>
+                        <!-- Pita horizontal -->
+                        <rect x="2" y="10" width="20" height="2" rx="1" fill="#fde047" opacity="0.95"/>
+                        <!-- Simpul kiri -->
+                        <path d="M10.5 8.5 C9 6 6 6 6.5 8.5 C7 10 10.5 9.5 10.5 9.5Z" fill="#fde047"/>
+                        <!-- Simpul kanan -->
+                        <path d="M13.5 8.5 C15 6 18 6 17.5 8.5 C17 10 13.5 9.5 13.5 9.5Z" fill="#fde047"/>
+                        <!-- Highlight kotak -->
+                        <rect x="3" y="11" width="18" height="2" rx="1" fill="white" opacity="0.15"/>
+                        <defs>
+                            <linearGradient id="gbox" x1="3" y1="11" x2="21" y2="19" gradientUnits="userSpaceOnUse">
+                                <stop offset="0%" stop-color="white" stop-opacity="0.3"/>
+                                <stop offset="100%" stop-color="black" stop-opacity="0.15"/>
+                            </linearGradient>
+                        </defs>
+                    </svg>
+                </div>`;
+            } else {
+                stampGridHTML += `
+                <div class="aspect-square rounded-full flex items-center justify-center border-2 border-dashed border-black bg-white transition-all duration-300">
+                    <span class="text-black font-bold text-xs">${i + 1}</span>
+                </div>`;
+            }
+        }
+
+        // History — always shown, persistent
+        const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+        const userHistory = (user.history || []).filter(h => !h.ts || h.ts >= cutoff).slice().reverse();
+        let historyHTML = '';
+        if (userHistory.length > 0) {
+            historyHTML = userHistory.map(entry => `
+                <div class="flex items-center justify-between bg-slate-700 p-3 rounded-xl border ${entry.note ? 'border-yellow-500/40' : 'border-slate-600'}">
+                    <div>
+                        <p class="text-sm text-white font-semibold">${entry.date}</p>
+                        ${entry.note ? `<p class="text-xs text-yellow-400 font-semibold mt-0.5"><i data-lucide="gift" class="w-3 h-3 inline mr-0.5"></i>${entry.note}</p>` : ''}
+                        <p class="text-xs text-slate-300 mt-0.5">Total stempel: <span class="font-bold text-green-400">${entry.total}</span></p>
+                    </div>
+                    <span class="px-3 py-1.5 rounded-lg text-sm font-bold min-w-[48px] text-center ${entry.change > 0 ? 'bg-green-500/20 text-green-300 border border-green-500/40' : 'bg-red-500/20 text-red-300 border border-red-500/40'}">
+                        ${entry.change > 0 ? '+' : ''}${entry.change}
+                    </span>
+                </div>
+            `).join('');
+        } else {
+            historyHTML = '<p class="text-center text-slate-400 text-sm py-8">Belum ada riwayat stempel</p>';
+        }
+
+        const tabs = [
+            { id: 'stamps', label: 'Stempel', icon: 'grid-3x3' },
+            { id: 'rewards', label: 'Reward', icon: 'gift' },
+            { id: 'history', label: 'Riwayat', icon: 'history' },
+            { id: 'qr', label: 'QR Code', icon: 'qr-code' },
+            { id: 'faq', label: 'FAQ', icon: 'circle-help' },
+        ];
+
+        let tabContent = '';
+        if (menu === 'stamps') {
+            tabContent = `
+            <div style="background:#f8fafc; border-radius:20px; border:1.5px solid #cbd5e1; box-shadow:0 2px 12px 0 rgba(100,116,139,0.10);" class="p-5">
+                <div class="text-center mb-4">
+                    <h3 class="text-sm font-bold text-slate-600">Kartu Stempel</h3>
+                    <p class="text-xs text-slate-400 mt-0.5">Kumpulkan ${maxStamps} stempel untuk reward!</p>
+                </div>
+                <div class="grid grid-cols-5 gap-2">${stampGridHTML}</div>
+                ${(currentProgress === 0 && user.stamps > 0) ? `
+                <div class="mt-4 flex items-center justify-center gap-2 text-green-700 bg-green-50 p-3 rounded-xl border border-green-200">
+                    <i data-lucide="check-circle-2" class="w-4 h-4 text-green-500"></i>
+                    <span class="font-semibold text-sm">Kartu penuh! Tukarkan reward sekarang.</span>
+                </div>` : ''}
+            </div>`;
+        } else if (menu === 'rewards') {
+            // Filter & sort
+            const rq = (state.memberRewardSearch || '').toLowerCase();
+            let filteredRewards = state.rewards.filter(r => r.label.toLowerCase().includes(rq));
+            const rs = state.memberRewardSort || 'default';
+            if (rs === 'az')           filteredRewards = filteredRewards.slice().sort((a, b) => a.label.localeCompare(b.label));
+            else if (rs === 'za')      filteredRewards = filteredRewards.slice().sort((a, b) => b.label.localeCompare(a.label));
+            else if (rs === 'stamp_asc')  filteredRewards = filteredRewards.slice().sort((a, b) => a.stamps - b.stamps);
+            else if (rs === 'stamp_desc') filteredRewards = filteredRewards.slice().sort((a, b) => b.stamps - a.stamps);
+
+            tabContent = `
+            <div class="bg-slate-800 rounded-2xl border border-slate-700 shadow-sm overflow-hidden">
+                <!-- Header -->
+                <div class="px-4 pt-4 pb-3 border-b border-slate-700">
+                    <h3 class="text-base font-bold text-white mb-3 flex items-center gap-2">
+                        <i data-lucide="gift" class="w-5 h-5 text-yellow-400"></i>Reward Pencapaian
+                    </h3>
+                    <!-- Search + Sort -->
+                    <div class="flex gap-2">
+                        <div class="relative flex-1">
+                            <i data-lucide="search" class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500"></i>
+                            <input type="text" placeholder="Cari reward..." autocomplete="off"
+                                class="w-full bg-slate-900 border border-slate-600 rounded-xl pl-9 pr-3 py-2 text-sm text-white placeholder-slate-500 focus:ring-2 focus:ring-yellow-500 focus:outline-none"
+                                value="${state.memberRewardSearch || ''}" oninput="handleMemberRewardSearch(this.value)" />
+                        </div>
+                        <select onchange="handleMemberRewardSort(this.value)" class="bg-slate-900 border border-slate-600 rounded-xl px-2 py-2 text-xs text-white focus:ring-2 focus:ring-yellow-500 focus:outline-none shrink-0">
+                            <option value="default"    ${rs === 'default'    ? 'selected' : ''}>Urutan</option>
+                            <option value="az"         ${rs === 'az'         ? 'selected' : ''}>Nama A→Z</option>
+                            <option value="za"         ${rs === 'za'         ? 'selected' : ''}>Nama Z→A</option>
+                            <option value="stamp_asc"  ${rs === 'stamp_asc'  ? 'selected' : ''}>Stempel ↑</option>
+                            <option value="stamp_desc" ${rs === 'stamp_desc' ? 'selected' : ''}>Stempel ↓</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Reward List -->
+                <div class="divide-y divide-slate-700/60 p-3 space-y-2">
+                    ${filteredRewards.length === 0 ? `
+                    <p class="text-center text-slate-500 text-sm py-6">Tidak ada reward ditemukan.</p>` :
+                    filteredRewards.map(r => {
+                        const reached = user.stamps >= r.stamps;
+                        return `
+                        <div class="flex items-center gap-3 p-3 rounded-xl border ${reached ? 'border-yellow-500/40 bg-yellow-500/10' : 'border-slate-600 bg-slate-700/30'}">
+                            <div class="p-2 rounded-lg shrink-0 ${reached ? 'bg-yellow-500/20' : 'bg-slate-600'}">
+                                <i data-lucide="${r.icon}" class="w-5 h-5 ${reached ? 'text-yellow-400' : 'text-slate-400'}"></i>
+                            </div>
+                            <div class="flex-1 min-w-0">
+                                <p class="font-semibold text-sm ${reached ? 'text-yellow-300' : 'text-slate-300'} truncate">${r.label}</p>
+                                <p class="text-xs ${reached ? 'text-yellow-500' : 'text-slate-500'}">${r.stamps} stempel</p>
+                            </div>
+                            ${reached
+                                ? `<button onclick="memberRedeemReward('${r.id}')"
+                                    class="shrink-0 flex items-center gap-1 bg-yellow-500 hover:bg-yellow-400 text-black text-xs font-bold px-3 py-1.5 rounded-xl transition-colors">
+                                    <i data-lucide="repeat-2" class="w-3.5 h-3.5"></i>Tukar
+                                  </button>`
+                                : `<span class="text-xs text-slate-500 shrink-0">${r.stamps - user.stamps} lagi</span>`
+                            }
+                        </div>`;
+                    }).join('')}
+                </div>
+            </div>`;
+        } else if (menu === 'history') {
+            tabContent = `
+            <div class="bg-slate-800 rounded-2xl p-5 border border-slate-700 shadow-sm">
+                <h3 class="text-base font-bold text-white mb-4 flex items-center gap-2">
+                    <i data-lucide="history" class="w-5 h-5 text-green-400"></i>Riwayat Stempel
+                </h3>
+                <p class="text-xs text-slate-500 mb-3">Riwayat tersimpan selama 30 hari terakhir.</p>
+                <div class="space-y-2">${historyHTML}</div>
+            </div>`;
+        } else if (menu === 'qr') {
+            tabContent = `
+            <div class="bg-slate-800 rounded-2xl p-5 border border-slate-700 shadow-sm text-center">
+                <h3 class="text-base font-bold text-white mb-1 flex items-center justify-center gap-2">
+                    <i data-lucide="qr-code" class="w-5 h-5 text-green-400"></i>QR Code Member
+                </h3>
+                <p class="text-xs text-slate-400 mb-4">Tunjukkan ke admin untuk menambah stempel</p>
+                <div class="flex flex-col items-center gap-2">
+                    <div id="qrcode" class="p-3 bg-white rounded-xl border border-slate-300 inline-block"></div>
+                </div>
+            </div>`;
+        } else if (menu === 'faq') {
+            const memberFaqs = [
+                {
+                    section: 'Stempel',
+                    icon: 'stamp',
+                    color: 'green',
+                    items: [
+                        { q: 'Bagaimana cara mendapatkan stempel?', a: 'Stempel diberikan oleh petugas Z-TRONIK setiap kali Anda melakukan transaksi atau servis. Tunjukkan nomor HP atau QR Code Anda kepada petugas, dan stempel akan langsung ditambahkan ke kartu Anda.' },
+                        { q: 'Berapa stempel yang bisa saya kumpulkan?', a: 'Tidak ada batas maksimal stempel yang bisa Anda kumpulkan. Setiap kali kartu penuh (sesuai jumlah kolom yang ditentukan), Anda berhak menukar reward, dan pengumpulan stempel akan berlanjut.' },
+                        { q: 'Apakah stempel saya bisa berkurang?', a: 'Ya, stempel akan berkurang saat Anda menukar reward. Selain itu, petugas dapat menyesuaikan jumlah stempel jika diperlukan (misalnya koreksi kesalahan input).' },
+                        { q: 'Bagaimana cara cek jumlah stempel saya?', a: 'Setelah login dengan nomor HP atau ID member, jumlah stempel Anda langsung tampil di halaman utama. Tab Stempel menampilkan kartu visual dengan kotak-kotak yang sudah terisi.' },
+                    ]
+                },
+                {
+                    section: 'Reward',
+                    icon: 'gift',
+                    color: 'yellow',
+                    items: [
+                        { q: 'Reward apa saja yang tersedia?', a: 'Daftar reward bisa dilihat di tab Reward. Setiap reward memiliki syarat jumlah stempel tertentu. Reward yang sudah bisa ditukar (stempel Anda sudah cukup) akan tampil dengan tombol "Tukar" berwarna kuning.' },
+                        { q: 'Bagaimana cara menukar reward?', a: 'Buka tab Reward, cari reward yang ingin ditukar, lalu klik tombol "Tukar". Akan muncul konfirmasi berisi detail penukaran. Klik "Ya" untuk melanjutkan, stempel Anda akan berkurang sesuai reward yang dipilih.' },
+                        { q: 'Apa yang terjadi setelah saya menukar reward?', a: 'Stempel Anda akan berkurang sesuai jumlah yang dibutuhkan reward tersebut. Penukaran akan tercatat di tab Riwayat dengan keterangan nama reward. Tunjukkan riwayat tersebut kepada petugas untuk mendapatkan reward Anda.' },
+                        { q: 'Bagaimana jika stempel saya belum cukup?', a: 'Reward yang belum bisa ditukar akan menampilkan keterangan "X lagi" yang menunjukkan berapa stempel lagi yang dibutuhkan. Tombol Tukar tidak akan muncul sampai stempel mencukupi.' },
+                        { q: 'Bisakah saya mencari reward tertentu?', a: 'Ya. Di tab Reward tersedia kolom pencarian untuk mencari berdasarkan nama reward, serta dropdown untuk mengurutkan berdasarkan nama (A-Z/Z-A) atau jumlah stempel (terendah/terbanyak).' },
+                    ]
+                },
+                {
+                    section: 'Riwayat',
+                    icon: 'history',
+                    color: 'purple',
+                    items: [
+                        { q: 'Apa yang tampil di tab Riwayat?', a: 'Tab Riwayat menampilkan semua transaksi stempel Anda dalam 30 hari terakhir, meliputi penambahan stempel dan penukaran reward, diurutkan dari yang terbaru.' },
+                        { q: 'Apa arti angka hijau dan merah di riwayat?', a: 'Angka hijau (+) berarti stempel bertambah, sedangkan angka merah (-) berarti stempel berkurang, misalnya saat penukaran reward.' },
+                        { q: 'Bagaimana cara mengetahui riwayat penukaran reward?', a: 'Penukaran reward ditandai dengan keterangan berwarna kuning bertuliskan nama reward yang ditukar, sehingga mudah dibedakan dari transaksi stempel biasa.' },
+                        { q: 'Berapa lama riwayat tersimpan?', a: 'Riwayat disimpan selama 30 hari terakhir. Data yang lebih lama tidak akan ditampilkan.' },
+                    ]
+                },
+                {
+                    section: 'Akun & QR Code',
+                    icon: 'qr-code',
+                    color: 'blue',
+                    items: [
+                        { q: 'Bagaimana cara login?', a: 'Masukkan nomor HP (awali dengan 0, contoh: 08123456789) atau ID member 10 digit pada halaman login, lalu klik "Cek Stempel Saya".' },
+                        { q: 'Apa itu QR Code di tab QR Code?', a: 'QR Code adalah identitas unik Anda sebagai member. Tunjukkan QR Code ini kepada petugas sebagai pengganti mengetik nomor HP, untuk mempercepat proses penambahan stempel.' },
+                        { q: 'Apakah saya perlu login ulang setiap kali membuka aplikasi?', a: 'Tidak. Sesi Anda akan tetap tersimpan meskipun halaman di-refresh atau browser ditutup, selama Anda tidak menekan tombol Keluar.' },
+                        { q: 'Bagaimana jika nomor HP atau ID saya tidak ditemukan?', a: 'Pastikan nomor HP diawali angka 0 (contoh: 08123456789). Jika masih tidak ditemukan, kemungkinan nomor tersebut belum terdaftar sebagai member. Hubungi petugas Z-TRONIK untuk pendaftaran.' },
+                    ]
+                },
+            ];
+
+            const colorMap = {
+                green:  { bg: 'bg-green-500/10',  border: 'border-green-500/30',  icon: 'text-green-400',  badge: 'bg-green-500/20 text-green-300 border-green-500/40' },
+                yellow: { bg: 'bg-yellow-500/10', border: 'border-yellow-500/30', icon: 'text-yellow-400', badge: 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40' },
+                purple: { bg: 'bg-purple-500/10', border: 'border-purple-500/30', icon: 'text-purple-400', badge: 'bg-purple-500/20 text-purple-300 border-purple-500/40' },
+                blue:   { bg: 'bg-blue-500/10',   border: 'border-blue-500/30',   icon: 'text-blue-400',   badge: 'bg-blue-500/20 text-blue-300 border-blue-500/40' },
+            };
+
+            const totalFaqPages = memberFaqs.length;
+            const faqPage = Math.min(state.memberFaqPage || 0, totalFaqPages - 1);
+            const section = memberFaqs[faqPage];
+            const c = colorMap[section.color];
+
+            tabContent = `
+            <div class="space-y-3">
+                <!-- Header -->
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 p-4">
+                    <div class="flex items-center gap-3">
+                        <div class="bg-green-700/30 p-2 rounded-xl"><i data-lucide="circle-help" class="w-5 h-5 text-green-400"></i></div>
+                        <div>
+                            <h2 class="text-sm font-bold text-white">FAQ — Panduan Member</h2>
+                            <p class="text-xs text-slate-400">Klik pertanyaan untuk melihat jawabannya.</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Navigasi Seksi -->
+                <div class="flex items-center justify-between gap-2">
+                    <button onclick="memberFaqPrev()" ${faqPage === 0 ? 'disabled' : ''}
+                        class="flex items-center gap-1 py-2 px-3 bg-slate-700 hover:bg-slate-600 disabled:opacity-30 text-white rounded-xl text-xs font-bold transition-colors">
+                        <i data-lucide="chevron-left" class="w-4 h-4"></i> Prev
+                    </button>
+                    <div class="flex items-center gap-1.5">
+                        ${memberFaqs.map((f, i) => `
+                        <button onclick="state.memberFaqPage=${i};state.memberFaqOpen=null;render()"
+                            class="w-2.5 h-2.5 rounded-full transition-all ${i === faqPage ? colorMap[f.color].icon.replace('text-', 'bg-') + ' scale-125' : 'bg-slate-600 hover:bg-slate-500'}">
+                        </button>`).join('')}
+                    </div>
+                    <button onclick="memberFaqNext()" ${faqPage >= totalFaqPages - 1 ? 'disabled' : ''}
+                        class="flex items-center gap-1 py-2 px-3 bg-slate-700 hover:bg-slate-600 disabled:opacity-30 text-white rounded-xl text-xs font-bold transition-colors">
+                        Next <i data-lucide="chevron-right" class="w-4 h-4"></i>
+                    </button>
+                </div>
+
+                <!-- Seksi Aktif -->
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 overflow-hidden">
+                    <div class="flex items-center gap-3 px-4 py-3 border-b border-slate-700/80 ${c.bg}">
+                        <div class="p-1.5 rounded-lg ${c.bg} border ${c.border}">
+                            <i data-lucide="${section.icon}" class="w-4 h-4 ${c.icon}"></i>
+                        </div>
+                        <div>
+                            <h3 class="font-bold text-white text-sm">${section.section}</h3>
+                            <p class="text-xs text-slate-500">${faqPage + 1} / ${totalFaqPages} &mdash; ${section.items.length} pertanyaan</p>
+                        </div>
+                    </div>
+                    <div class="divide-y divide-slate-700/50">
+                        ${section.items.map((item, idx) => {
+                            const faqId = 'mfaq_' + faqPage + '_' + idx;
+                            const isOpen = state.memberFaqOpen === faqId;
+                            return `
+                            <div>
+                                <button onclick="toggleMemberFaq('${faqId}')"
+                                    class="w-full flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-slate-700/40 transition-colors">
+                                    <span class="flex items-center gap-2.5 flex-1 min-w-0">
+                                        <span class="shrink-0 inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-bold border ${c.badge}">${idx + 1}</span>
+                                        <span class="text-xs font-semibold ${isOpen ? c.icon : 'text-slate-200'}">${item.q}</span>
+                                    </span>
+                                    <i data-lucide="chevron-down" class="w-4 h-4 ${isOpen ? c.icon : 'text-slate-500'} shrink-0 transition-transform duration-200" style="transform:${isOpen ? 'rotate(180deg)' : 'rotate(0deg)'}"></i>
+                                </button>
+                                ${isOpen ? `
+                                <div class="px-4 pb-3">
+                                    <div class="ml-7 bg-slate-900/60 rounded-xl p-3 border ${c.border}">
+                                        <p class="text-xs text-slate-300 leading-relaxed">${item.a}</p>
+                                    </div>
+                                </div>` : ''}
+                            </div>`;
+                        }).join('')}
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        return `
+        <div class="flex-1 flex flex-col bg-slate-900 min-h-screen">
+            <div class="bg-slate-800 border-b border-slate-700 px-4 py-3 flex justify-between items-center sticky top-0 z-10">
+                <div class="flex items-center space-x-3">
+                    <div class="bg-green-600 p-2 rounded-lg"><i data-lucide="zap" class="w-5 h-5 text-white"></i></div>
+                    <div>
+                        <h1 class="text-xl font-black text-green-400 tracking-wide">Z-TRONIK</h1>
+                        <p class="text-xs text-slate-400">ID: ${user.id}</p>
+                    </div>
+                </div>
+                <button onclick="handleLogout()" class="text-slate-500 hover:text-red-400 p-2"><i data-lucide="log-out" class="w-5 h-5"></i></button>
+            </div>
+
+            <div class="bg-green-800 text-white px-5 py-5">
+                <h2 class="text-xl font-bold mb-0.5">Halo, ${user.name}!</h2>
+                <p class="text-green-300 text-sm mb-4">${normalizePhone(user.phone)}</p>
+                <div class="flex items-center justify-between bg-black/20 p-3 rounded-xl border border-white/10">
+                    <div>
+                        <p class="text-xs text-green-300">Total Stempel</p>
+                        <p class="text-3xl font-black text-white">${user.stamps}</p>
+                    </div>
+                    ${completedCards > 0 ? `
+                    <div class="text-right">
+                        <p class="text-xs text-green-300">Reward Tersedia</p>
+                        <p class="text-xl font-bold text-yellow-300 flex items-center gap-1 justify-end">${completedCards} <i data-lucide="award" class="w-5 h-5"></i></p>
+                    </div>` : ''}
+                </div>
+            </div>
+
+            <div class="bg-slate-800 border-b border-slate-700 flex">
+                ${tabs.map(t => `
+                <button onclick="setActiveMenu('${t.id}')" class="flex-1 py-3 flex flex-col items-center gap-1 text-xs font-medium transition-all border-b-2 ${menu === t.id ? 'border-green-500 text-green-400' : 'border-transparent text-slate-500'}">
+                    <i data-lucide="${t.icon}" class="w-4 h-4"></i>${t.label}
+                </button>`).join('')}
+            </div>
+
+            <div class="flex-1 overflow-y-auto p-4">
+                <div class="pb-6">${tabContent}</div>
+            </div>
+
+            ${copyrightHTML()}
+        </div>`;
+    }
+
+    // ===================== RENDER ADMIN =====================
+    function renderAdminView() {
+        const menu = state.activeAdminMenu;
+
+        const adminMenus = [
+            { id: 'member', label: 'Member', icon: 'users' },
+            { id: 'stamps', label: 'Stempel', icon: 'stamp' },
+            { id: 'reward', label: 'Reward', icon: 'gift' },
+            { id: 'history', label: 'Riwayat', icon: 'history' },
+            { id: 'setting', label: 'Setting', icon: 'settings' },
+        ];
+
+        let content = '';
+
+        // ---- MENU MEMBER ----
+        if (menu === 'member') {
+            const PAGE_SIZE = 5;
+            let filtered = state.users.filter(u =>
+                u.name.toLowerCase().includes((state.adminMemberSearch || '').toLowerCase()) ||
+                u.phone.includes(state.adminMemberSearch || '') ||
+                (u.id || '').toString().includes(state.adminMemberSearch || '')
+            );
+            if (state.adminMemberSort === 'stamps_desc') filtered = filtered.slice().sort((a, b) => b.stamps - a.stamps);
+            else if (state.adminMemberSort === 'stamps_asc') filtered = filtered.slice().sort((a, b) => a.stamps - b.stamps);
+            else if (state.adminMemberSort === 'az') filtered = filtered.slice().sort((a, b) => a.name.localeCompare(b.name));
+            else if (state.adminMemberSort === 'za') filtered = filtered.slice().sort((a, b) => b.name.localeCompare(a.name));
+            else filtered = filtered.slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+            const totalPages = Math.ceil(filtered.length / PAGE_SIZE);
+            const page = Math.min(state.adminMemberPage, Math.max(0, totalPages - 1));
+            const paged = filtered.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE);
+
+            const memberCards = paged.map(u => {
+                const isEditing = state.editMember && state.editMember.id == u.id;
+
+                return `
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 shadow-sm p-3">
+                    ${isEditing ? `
+                    <form onsubmit="saveEditMember(event)" autocomplete="off" class="space-y-2">
+                        <p class="text-xs font-bold text-slate-400">Edit Member</p>
+                        <input type="text" placeholder="Nama" value="${state.editMember.name}" oninput="handleEditName(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-3 py-2 text-white text-sm focus:ring-2 focus:ring-green-500 focus:outline-none" />
+                        <input type="text" placeholder="Alamat" value="${state.editMember.address}" oninput="handleEditAddress(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-3 py-2 text-white text-sm focus:ring-2 focus:ring-green-500 focus:outline-none" />
+                        <input type="tel" inputmode="numeric" pattern="[0-9]*" placeholder="Nomor HP (10-13 digit)" value="${state.editMember.phone}" oninput="handleEditPhone(this.value, this)" minlength="10" maxlength="13" autocomplete="off" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-3 py-2 text-white text-sm focus:ring-2 focus:ring-green-500 focus:outline-none" />
+                        <p class="text-xs text-slate-500">ID tidak dapat diubah: <span class="text-slate-300 font-mono">${u.id}</span></p>
+                        <div class="flex gap-2">
+                            <button type="submit" class="flex-1 py-2 bg-green-600 hover:bg-green-500 text-white rounded-xl text-sm font-bold">Simpan</button>
+                            <button type="button" onclick="cancelEditMember()" class="flex-1 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-xl text-sm font-bold">Batal</button>
+                        </div>
+                    </form>
+                    ` : `
+                    <div class="flex items-center gap-2">
+                        <div class="flex-1 min-w-0">
+                            <p class="font-bold text-white text-sm truncate">${u.name}</p>
+                            <p class="text-xs text-slate-400 truncate">${u.phone}${u.address ? ' · ' + u.address : ''}</p>
+                            <p class="text-xs text-slate-600 font-mono">ID: ${u.id}</p>
+                        </div>
+                        <span class="bg-green-500/20 text-green-400 border border-green-500/30 px-2.5 py-1 rounded-full font-bold text-sm shrink-0">${u.stamps} ✦</span>
+                        <button onclick="startEditMember(${u.id})" title="Edit" class="p-2 bg-blue-600/20 text-blue-400 border border-blue-500/30 hover:bg-blue-600/30 rounded-xl transition-colors shrink-0">
+                            <i data-lucide="pencil" class="w-4 h-4"></i>
+                        </button>
+                        <button onclick="deleteMember(${u.id})" title="Hapus" class="p-2 bg-red-500/10 text-red-400 border border-red-500/30 hover:bg-red-500/20 rounded-xl transition-colors shrink-0">
+                            <i data-lucide="trash-2" class="w-4 h-4"></i>
+                        </button>
+                    </div>
+                    `}
+                </div>`;
+            }).join('');
+
+            content = `
+            <div class="space-y-4">
+                <!-- Summary -->
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 p-4">
+                    <p class="text-sm text-slate-400">Total Member Terdaftar</p>
+                    <p class="text-3xl font-black text-white">${state.users.length}</p>
+                </div>
+
+                <!-- Tambah Member -->
+                <button onclick="toggleAddMember()" class="w-full flex items-center justify-center gap-2 bg-green-600 hover:bg-green-500 text-white py-3 rounded-2xl font-bold text-sm transition-colors">
+                    <i data-lucide="${state.showAddMember ? 'x' : 'user-plus'}" class="w-5 h-5"></i>
+                    ${state.showAddMember ? 'Batal Tambah Member' : 'Tambah Member Baru'}
+                </button>
+
+                ${state.showAddMember ? `
+                <div class="bg-slate-800 p-4 rounded-2xl border border-slate-700">
+                    <h2 class="text-sm font-bold mb-3 text-white">Form Pendaftaran Member</h2>
+                    <form onsubmit="handleAddMember(event)" autocomplete="off" class="flex flex-col gap-3">
+                        <input type="text" placeholder="Nama Lengkap *" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" value="${state.newMemberName}" oninput="handleNewMemberName(this.value)" />
+                        <input type="text" placeholder="Alamat" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" value="${state.newMemberAddress}" oninput="handleNewMemberAddress(this.value)" />
+                        <input type="tel" inputmode="numeric" pattern="[0-9]*" placeholder="Nomor Handphone (10-13 digit) *" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" value="${state.newMemberPhone}" oninput="handleNewMemberPhone(this.value, this)" minlength="10" maxlength="13" autocomplete="off" />
+                        <p class="text-xs text-slate-500">ID member (10 digit) akan dibuat otomatis oleh sistem.</p>
+                        <button type="submit" class="w-full bg-green-600 hover:bg-green-500 py-2.5 rounded-xl font-bold text-white transition-colors">Daftarkan Member</button>
+                    </form>
+                </div>` : ''}
+
+                <!-- Search & Sort -->
+                <div class="flex gap-2">
+                    <div class="relative flex-1">
+                        <i data-lucide="search" class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500"></i>
+                        <input type="text" id="adminMemberSearchInput" placeholder="Cari nama, HP, ID..." class="w-full bg-slate-800 border border-slate-600 rounded-xl pl-9 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" value="${state.adminMemberSearch || ''}" oninput="handleAdminMemberSearch(this.value)" />
+                    </div>
+                    <select onchange="handleAdminMemberSort(this.value)" class="bg-slate-800 border border-slate-600 rounded-xl px-3 py-2.5 text-sm text-white focus:ring-2 focus:ring-green-500 focus:outline-none">
+                        <option value="time"        ${state.adminMemberSort === 'time'        ? 'selected' : ''}>Terbaru</option>
+                        <option value="stamps_desc" ${state.adminMemberSort === 'stamps_desc' ? 'selected' : ''}>Stempel Terbanyak</option>
+                        <option value="stamps_asc"  ${state.adminMemberSort === 'stamps_asc'  ? 'selected' : ''}>Stempel Terendah</option>
+                        <option value="az"          ${state.adminMemberSort === 'az'          ? 'selected' : ''}>Nama A-Z</option>
+                        <option value="za"          ${state.adminMemberSort === 'za'          ? 'selected' : ''}>Nama Z-A</option>
+                    </select>
+                </div>
+
+                <!-- Member Cards -->
+                <div class="space-y-3">
+                    ${filtered.length === 0 ? '<div class="text-center text-slate-500 py-10">Tidak ada member ditemukan.</div>' : memberCards}
+                </div>
+
+                <!-- Pagination -->
+                ${totalPages > 1 ? `
+                <div class="flex items-center justify-between">
+                    <button onclick="adminPrevPage('adminMember')" ${page === 0 ? 'disabled' : ''} class="py-2 px-4 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-xl text-sm font-bold transition-colors">← Sebelumnya</button>
+                    <span class="text-slate-400 text-sm">${page + 1} / ${totalPages}</span>
+                    <button onclick="adminNextPage('adminMember')" ${page >= totalPages - 1 ? 'disabled' : ''} class="py-2 px-4 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-xl text-sm font-bold transition-colors">Selanjutnya →</button>
+                </div>` : ''}
+            </div>`;
+        }
+
+        // ---- MENU STAMPS ----
+        else if (menu === 'stamps') {
+            const usersWithStamps = state.users.filter(u => u.stamps > 0 || u.maxStamps);
+            content = `
+            <div class="space-y-4">
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 p-4">
+                    <h2 class="text-sm font-bold text-white mb-1">Kolom Stempel Default</h2>
+                    <p class="text-xs text-slate-400 mb-3">Berlaku untuk member yang belum diatur secara individual.</p>
+                    <div class="flex items-center gap-3">
+                        <input type="number" min="5" max="100" value="${state.maxStamps}" oninput="handleGlobalMaxStamps(this.value)" class="w-20 bg-slate-900 border border-slate-600 rounded-xl px-3 py-2.5 text-white text-center font-bold focus:ring-2 focus:ring-green-500 focus:outline-none" />
+                        <span class="text-slate-400 text-sm flex-1">kolom stempel per kartu</span>
+                        <button onclick="saveGlobalMaxStamps()" class="py-2 px-4 bg-green-600 hover:bg-green-500 text-white rounded-xl text-sm font-bold transition-colors">OK</button>
+                    </div>
+                </div>
+
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 overflow-hidden">
+                    <div class="px-4 py-3 border-b border-slate-700 space-y-2">
+                        <h2 class="text-sm font-bold text-white">Stempel Per Member</h2>
+                        <p class="text-xs text-slate-400">Kelola stempel dan kolom kartu setiap member.</p>
+                        <!-- Search + QR scan -->
+                        <div class="flex gap-2 pt-1">
+                            <div class="relative flex-1">
+                                <i data-lucide="search" class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500"></i>
+                                <input type="text" id="stampSearch" placeholder="Cari nama, HP, ID..." class="w-full bg-slate-900 border border-slate-600 rounded-xl pl-9 pr-4 py-2 text-sm text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" value="${state.stampSearch || ''}" oninput="handleStampSearch(this.value)" />
+                            </div>
+                            <button onclick="toggleQrScanner()" title="Scan QR Code" class="p-2 bg-green-600/20 text-green-400 border border-green-500/30 hover:bg-green-600/30 rounded-xl transition-colors shrink-0">
+                                <i data-lucide="scan-line" class="w-5 h-5"></i>
+                            </button>
+                        </div>
+                        <!-- QR Scanner area -->
+                        ${state.showQrScanner ? `
+                        <div class="bg-slate-900 rounded-xl border border-green-500/40 p-3 space-y-2">
+                            <div class="flex items-center justify-between">
+                                <p class="text-xs text-green-400 font-semibold flex items-center gap-1"><i data-lucide="camera" class="w-3.5 h-3.5"></i> Scan QR Code Member</p>
+                                <button onclick="closeQrScanner()" class="text-slate-400 hover:text-red-400 p-1 rounded-lg transition-colors">
+                                    <i data-lucide="x" class="w-4 h-4"></i>
+                                </button>
+                            </div>
+                            <div class="relative w-full" style="max-width:280px;margin:0 auto;">
+                                <video id="qrVideo" class="w-full rounded-xl border border-slate-700" autoplay playsinline muted style="display:block;"></video>
+                                <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                    <div class="w-40 h-40 border-2 border-green-400 rounded-xl opacity-70"></div>
+                                </div>
+                            </div>
+                            <p class="text-xs text-slate-500 text-center">Arahkan kamera ke QR Code member</p>
+                        </div>` : ''}
+                    </div>
+                    <div class="divide-y divide-slate-700">
+                        ${(() => {
+                            const STAMP_PAGE_SIZE = 5;
+                            const q = (state.stampSearch || '').toLowerCase();
+                            const visibleUsers = q
+                                ? state.users.filter(u =>
+                                    u.name.toLowerCase().includes(q) ||
+                                    u.phone.includes(q) ||
+                                    (u.id || '').toString().includes(q))
+                                : state.users;
+                            if (visibleUsers.length === 0) return '<p class="text-slate-500 text-sm text-center p-6">Tidak ada member ditemukan.</p>';
+                            const totalStampPages = Math.ceil(visibleUsers.length / STAMP_PAGE_SIZE);
+                            const stampPage = Math.min(state.stampMemberPage || 0, Math.max(0, totalStampPages - 1));
+                            const pagedUsers = visibleUsers.slice(stampPage * STAMP_PAGE_SIZE, stampPage * STAMP_PAGE_SIZE + STAMP_PAGE_SIZE);
+                            const paginationHtml = totalStampPages > 1 ? `
+                                <div class="flex items-center justify-between px-4 py-2 border-t border-slate-700">
+                                    <button onclick="stampMemberPrevPage()" ${stampPage === 0 ? 'disabled' : ''} class="py-1.5 px-3 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-xl text-xs font-bold transition-colors">← Prev</button>
+                                    <span class="text-slate-400 text-xs">${stampPage + 1} / ${totalStampPages}</span>
+                                    <button onclick="stampMemberNextPage()" ${stampPage >= totalStampPages - 1 ? 'disabled' : ''} class="py-1.5 px-3 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-xl text-xs font-bold transition-colors">Next →</button>
+                                </div>` : '';
+                            const cardsHtml = pagedUsers.map(u => {
+                                const stampInput = state.memberStampInputs[u.id] !== undefined ? state.memberStampInputs[u.id] : 1;
+                                const colVal     = u.maxStamps || state.maxStamps;
+                                const colInput   = state.memberStampCols[u.id] !== undefined ? state.memberStampCols[u.id] : colVal;
+                                const isAdd      = (state.stampActionType[u.id]||'add') === 'add';
+                                return `
+                                <div class="px-3 py-3 space-y-2">
+                                    <!-- Info member -->
+                                    <div class="flex items-start justify-between gap-2">
+                                        <div class="flex-1 min-w-0">
+                                            <p class="font-bold text-white text-sm truncate">${u.name}</p>
+                                            <p class="text-xs text-slate-500 truncate"><i data-lucide="phone" class="w-3 h-3 inline mr-0.5"></i>${u.phone}${u.address ? ' · ' + u.address : ''}</p>
+                                            <p class="text-xs text-slate-600 font-mono"><i data-lucide="hash" class="w-3 h-3 inline mr-0.5"></i>${u.id}</p>
+                                        </div>
+                                        <span class="bg-green-500/20 text-green-400 border border-green-500/30 px-2.5 py-1 rounded-full font-bold text-sm shrink-0">${u.stamps} ✦</span>
+                                    </div>
+                                    <!-- Stempel row: ➖ | − | input | + | ➕ -->
+                                    <p class="text-xs text-slate-400 font-medium">Tambah / Kurangi Stempel</p>
+                                    <div class="flex items-center gap-1.5">
+                                        <button onclick="handleStampActionType('${u.id}','sub'); doStampAction('${u.id}')"
+                                            title="Kurangi stempel"
+                                            class="shrink-0 w-8 h-8 flex items-center justify-center bg-red-500/10 text-red-400 border border-red-500/30 hover:bg-red-500/25 rounded-lg transition-colors">
+                                            <i data-lucide="minus-circle" class="w-4 h-4"></i>
+                                        </button>
+                                        <button onclick="changeStampInput('${u.id}', -1)" class="shrink-0 w-6 h-8 flex items-center justify-center bg-slate-700 hover:bg-slate-600 text-slate-300 rounded-lg transition-colors">
+                                            <i data-lucide="minus" class="w-3 h-3"></i>
+                                        </button>
+                                        <input id="stampInput_${u.id}" type="number" min="1" max="999" value="${stampInput}"
+                                            oninput="handleStampInput('${u.id}', this.value)"
+                                            class="flex-1 bg-slate-900 border border-slate-600 rounded-lg px-1 py-1.5 text-white text-center font-bold text-sm focus:ring-2 focus:ring-green-500 focus:outline-none" />
+                                        <button onclick="changeStampInput('${u.id}', 1)" class="shrink-0 w-6 h-8 flex items-center justify-center bg-slate-700 hover:bg-slate-600 text-slate-300 rounded-lg transition-colors">
+                                            <i data-lucide="plus" class="w-3 h-3"></i>
+                                        </button>
+                                        <button onclick="handleStampActionType('${u.id}','add'); doStampAction('${u.id}')"
+                                            title="Tambah stempel"
+                                            class="shrink-0 w-8 h-8 flex items-center justify-center bg-green-500/10 text-green-400 border border-green-500/30 hover:bg-green-500/25 rounded-lg transition-colors">
+                                            <i data-lucide="plus-circle" class="w-4 h-4"></i>
+                                        </button>
+                                    </div>
+                                    <!-- Kolom kartu row: ➖ | − | input | + | ➕ -->
+                                    <p class="text-xs text-slate-400 font-medium">Atur Jumlah Kolom Kartu</p>
+                                    <div class="flex items-center gap-1.5">
+                                        <button onclick="changeColInput('${u.id}', -1); saveMemberStampCols('${u.id}')"
+                                            title="Kurangi kolom"
+                                            class="shrink-0 w-8 h-8 flex items-center justify-center bg-slate-600/50 text-slate-300 border border-slate-600 hover:bg-slate-600 rounded-lg transition-colors">
+                                            <i data-lucide="minus-circle" class="w-4 h-4"></i>
+                                        </button>
+                                        <button onclick="changeColInput('${u.id}', -1)" class="shrink-0 w-6 h-8 flex items-center justify-center bg-slate-700 hover:bg-slate-600 text-slate-300 rounded-lg transition-colors">
+                                            <i data-lucide="minus" class="w-3 h-3"></i>
+                                        </button>
+                                        <input id="colInput_${u.id}" type="number" min="1" max="100" value="${colInput}"
+                                            oninput="handleMemberStampCols('${u.id}', this.value)"
+                                            class="flex-1 bg-slate-900 border border-slate-600 rounded-lg px-1 py-1.5 text-blue-400 text-center font-bold text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none" />
+                                        <button onclick="changeColInput('${u.id}', 1)" class="shrink-0 w-6 h-8 flex items-center justify-center bg-slate-700 hover:bg-slate-600 text-slate-300 rounded-lg transition-colors">
+                                            <i data-lucide="plus" class="w-3 h-3"></i>
+                                        </button>
+                                        <button onclick="changeColInput('${u.id}', 1); saveMemberStampCols('${u.id}')"
+                                            title="Tambah kolom"
+                                            class="shrink-0 w-8 h-8 flex items-center justify-center bg-blue-500/10 text-blue-400 border border-blue-500/30 hover:bg-blue-500/25 rounded-lg transition-colors">
+                                            <i data-lucide="plus-circle" class="w-4 h-4"></i>
+                                        </button>
+                                    </div>
+                                </div>`;
+                            }).join('');
+                            return cardsHtml + paginationHtml;
+                        })()}
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        // ---- MENU REWARD ----
+        else if (menu === 'reward') {
+            const iconOptions = ['gift', 'tag', 'percent', 'wrench', 'star', 'award', 'zap', 'heart', 'coffee', 'shopping-bag'];
+
+            // Tukar Reward: pilih member
+            const selectedRedeemMember = state.redeemMemberId ? state.users.find(u => u.id == state.redeemMemberId) : null;
+            const eligibleRewards = selectedRedeemMember
+                ? state.rewards.filter(r => selectedRedeemMember.stamps >= r.stamps)
+                : [];
+
+            content = `
+            <div class="space-y-4">
+
+                <!-- ===== TUKAR REWARD ===== -->
+                <div class="bg-gradient-to-br from-yellow-900/40 to-slate-800 rounded-2xl border border-yellow-500/30 p-4 space-y-3">
+                    <div class="flex items-center gap-2">
+                        <div class="bg-yellow-500/20 p-2 rounded-xl"><i data-lucide="repeat-2" class="w-5 h-5 text-yellow-400"></i></div>
+                        <div>
+                            <h2 class="text-sm font-bold text-white">Tukar Stempel dengan Reward</h2>
+                            <p class="text-xs text-slate-400">Pilih member lalu pilih reward yang ingin ditukar.</p>
+                        </div>
+                    </div>
+
+                    <!-- Pilih Member via Cari / Scan -->
+                    <div class="space-y-2">
+                        <label class="text-xs text-slate-400 block">Cari Member</label>
+                        <div class="flex gap-2">
+                            <div class="relative flex-1">
+                                <i data-lucide="search" class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500"></i>
+                                <input type="text" id="redeemSearch" placeholder="Nama, HP, atau ID..." autocomplete="off"
+                                    class="w-full bg-slate-900 border border-slate-600 rounded-xl pl-9 pr-3 py-2 text-sm text-white placeholder-slate-500 focus:ring-2 focus:ring-yellow-500 focus:outline-none"
+                                    value="${state.redeemMemberSearch}" oninput="handleRedeemMemberSearch(this.value)" />
+                            </div>
+                            <button onclick="toggleRedeemQrScanner()" title="Scan QR" class="p-2 bg-yellow-500/20 text-yellow-400 border border-yellow-500/30 hover:bg-yellow-500/30 rounded-xl transition-colors shrink-0">
+                                <i data-lucide="${state.showRedeemQrScanner ? 'x' : 'scan-line'}" class="w-5 h-5"></i>
+                            </button>
+                        </div>
+
+                        ${state.showRedeemQrScanner ? `
+                        <div class="bg-slate-900 rounded-xl border border-yellow-500/40 p-3 space-y-2">
+                            <div class="flex items-center justify-between">
+                                <p class="text-xs text-yellow-400 font-semibold flex items-center gap-1"><i data-lucide="camera" class="w-3.5 h-3.5"></i> Scan QR Code Member</p>
+                                <button onclick="closeRedeemQrScanner()" class="text-slate-400 hover:text-red-400 p-1 rounded-lg transition-colors">
+                                    <i data-lucide="x" class="w-4 h-4"></i>
+                                </button>
+                            </div>
+                            <div class="relative w-full" style="max-width:260px;margin:0 auto;">
+                                <video id="redeemQrVideo" class="w-full rounded-xl border border-slate-700" autoplay playsinline muted style="display:block;"></video>
+                                <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                    <div class="w-36 h-36 border-2 border-yellow-400 rounded-xl opacity-70"></div>
+                                </div>
+                            </div>
+                            <p class="text-xs text-slate-500 text-center">Arahkan kamera ke QR Code member</p>
+                        </div>` : ''}
+
+                        ${(() => {
+                            const q = (state.redeemMemberSearch || '').toLowerCase().trim();
+                            if (!q && !state.redeemMemberId) return '<p class="text-xs text-slate-500 text-center py-2">Ketik nama/HP/ID atau scan QR untuk memilih member.</p>';
+                            const filtered = q ? state.users.filter(u =>
+                                u.name.toLowerCase().includes(q) ||
+                                u.phone.includes(q) ||
+                                (u.id||'').toString().includes(q)
+                            ) : [];
+                            if (q && filtered.length === 0) return '<p class="text-xs text-slate-500 text-center py-2">Member tidak ditemukan.</p>';
+                            return filtered.map(u => `
+                            <div onclick="handleRedeemMember('${u.id}')"
+                                class="flex items-center gap-3 bg-slate-900/60 rounded-xl px-3 py-2.5 border ${state.redeemMemberId == u.id ? 'border-yellow-500' : 'border-slate-700'} cursor-pointer transition-all hover:border-yellow-500/50">
+                                <div class="flex-1 min-w-0">
+                                    <p class="text-white text-sm font-bold truncate">${u.name}</p>
+                                    <p class="text-xs text-slate-400">${u.phone}${u.address ? ' · '+u.address : ''}</p>
+                                </div>
+                                <span class="bg-green-500/20 text-green-400 border border-green-500/30 px-2 py-0.5 rounded-full font-bold text-xs shrink-0">${u.stamps} ✦</span>
+                            </div>`).join('');
+                        })()}
+                    </div>
+
+                    ${selectedRedeemMember ? `
+                    <!-- Info stempel member -->
+                    <div class="bg-slate-900/60 rounded-xl px-3 py-2 flex items-center gap-3">
+                        <i data-lucide="user" class="w-4 h-4 text-slate-400 shrink-0"></i>
+                        <div class="flex-1 min-w-0">
+                            <p class="text-white text-sm font-bold truncate">${selectedRedeemMember.name}</p>
+                            <p class="text-xs text-slate-400">${selectedRedeemMember.phone}</p>
+                        </div>
+                        <span class="bg-green-500/20 text-green-400 border border-green-500/30 px-2.5 py-1 rounded-full font-bold text-sm shrink-0">${selectedRedeemMember.stamps} ✦</span>
+                    </div>
+
+                    <!-- Pilih Reward -->
+                    <div>
+                        <label class="text-xs text-slate-400 mb-1 block">Reward yang tersedia</label>
+                        ${eligibleRewards.length === 0 ? `
+                        <div class="text-center py-4 text-slate-500 text-sm">
+                            <i data-lucide="frown" class="w-8 h-8 mx-auto mb-1 opacity-40"></i>
+                            Stempel belum cukup untuk reward apapun.
+                        </div>` : `
+                        <div class="space-y-2">
+                            ${eligibleRewards.map(r => `
+                            <div class="flex items-center gap-3 bg-slate-900/60 rounded-xl px-3 py-2.5 border ${state.redeemRewardId == r.id ? 'border-yellow-500' : 'border-slate-700'} cursor-pointer transition-all" onclick="handleRedeemReward('${r.id}')">
+                                <div class="bg-yellow-500/20 p-2 rounded-lg shrink-0"><i data-lucide="${r.icon}" class="w-4 h-4 text-yellow-400"></i></div>
+                                <div class="flex-1 min-w-0">
+                                    <p class="text-white text-sm font-semibold">${r.label}</p>
+                                    <p class="text-yellow-400 text-xs font-bold">${r.stamps} ✦ stempel</p>
+                                </div>
+                                <div class="shrink-0">
+                                    ${state.redeemRewardId == r.id
+                                        ? '<div class="w-5 h-5 rounded-full bg-yellow-500 flex items-center justify-center"><i data-lucide="check" class="w-3 h-3 text-black"></i></div>'
+                                        : '<div class="w-5 h-5 rounded-full border-2 border-slate-600"></div>'}
+                                </div>
+                            </div>`).join('')}
+                        </div>`}
+                    </div>
+
+                    ${state.redeemRewardId && eligibleRewards.find(r => r.id == state.redeemRewardId) ? (() => {
+                        const r = eligibleRewards.find(r => r.id == state.redeemRewardId);
+                        const sisa = selectedRedeemMember.stamps - r.stamps;
+                        return `
+                    <!-- Ringkasan & Tombol Tukar -->
+                    <div class="bg-yellow-500/10 border border-yellow-500/30 rounded-xl p-3 space-y-1">
+                        <p class="text-xs text-yellow-300 font-semibold">Ringkasan Penukaran:</p>
+                        <div class="flex justify-between text-xs text-slate-300">
+                            <span>Stempel saat ini</span><span class="font-bold text-green-400">${selectedRedeemMember.stamps} ✦</span>
+                        </div>
+                        <div class="flex justify-between text-xs text-slate-300">
+                            <span>Dikurangi (${r.label})</span><span class="font-bold text-red-400">-${r.stamps} ✦</span>
+                        </div>
+                        <div class="border-t border-yellow-500/20 pt-1 flex justify-between text-xs text-slate-300">
+                            <span>Sisa stempel</span><span class="font-bold text-white">${sisa} ✦</span>
+                        </div>
+                    </div>
+                    <button onclick="doRedeemReward()" class="w-full py-3 bg-yellow-500 hover:bg-yellow-400 text-black font-bold rounded-xl text-sm transition-colors flex items-center justify-center gap-2">
+                        <i data-lucide="check-circle" class="w-5 h-5"></i>
+                        Tukarkan Reward Sekarang
+                    </button>`;
+                    })() : ''}
+                    ` : ''}
+                </div>
+
+                <!-- ===== DAFTAR & KELOLA REWARD ===== -->
+                <button onclick="toggleAddReward()" class="w-full flex items-center justify-center gap-2 bg-yellow-600 hover:bg-yellow-500 text-white py-3 rounded-2xl font-bold text-sm transition-colors">
+                    <i data-lucide="${state.showAddReward ? 'x' : 'plus'}" class="w-5 h-5"></i>
+                    ${state.showAddReward ? 'Batal Tambah Reward' : 'Tambah Reward Baru'}
+                </button>
+
+                ${state.showAddReward ? `
+                <div class="bg-slate-800 p-4 rounded-2xl border border-slate-700">
+                    <h2 class="text-sm font-bold mb-3 text-white">Form Tambah Reward</h2>
+                    <form onsubmit="handleAddReward(event)" autocomplete="off" class="flex flex-col gap-3">
+                        <input type="text" placeholder="Label Reward (cth: Diskon 5%)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:ring-2 focus:ring-yellow-500 focus:outline-none" value="${state.newRewardLabel}" oninput="handleNewRewardLabel(this.value)" />
+                        <input type="number" placeholder="Jumlah stempel yang dibutuhkan" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:ring-2 focus:ring-yellow-500 focus:outline-none" value="${state.newRewardStamps}" oninput="handleNewRewardStamps(this.value)" />
+                        <select onchange="handleNewRewardIcon(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white focus:ring-2 focus:ring-yellow-500 focus:outline-none">
+                            ${iconOptions.map(ic => `<option value="${ic}" ${state.newRewardIcon === ic ? 'selected' : ''}>${ic}</option>`).join('')}
+                        </select>
+                        <button type="submit" class="w-full bg-yellow-600 hover:bg-yellow-500 py-2.5 rounded-xl font-bold text-white transition-colors">Tambah Reward</button>
+                    </form>
+                </div>` : ''}
+
+                <div class="space-y-3">
+                    ${(() => {
+                        if (state.rewards.length === 0) return '<p class="text-center text-slate-500 py-8">Belum ada reward.</p>';
+                        const RWD_PAGE = 5;
+                        const totalRwdPages = Math.ceil(state.rewards.length / RWD_PAGE);
+                        const rwdPage = Math.min(state.rewardPage || 0, Math.max(0, totalRwdPages - 1));
+                        const pagedRewards = state.rewards.slice(rwdPage * RWD_PAGE, rwdPage * RWD_PAGE + RWD_PAGE);
+                        const iconOptions2 = ['gift', 'tag', 'percent', 'wrench', 'star', 'award', 'zap', 'heart', 'coffee', 'shopping-bag'];
+                        const cards = pagedRewards.map(r => {
+                            const isEditing = state.editReward && state.editReward.id == r.id;
+                            return `
+                            <div class="bg-slate-800 rounded-2xl border border-slate-700 p-4">
+                                ${isEditing ? `
+                                <form onsubmit="saveEditReward(event)" autocomplete="off" class="space-y-2">
+                                    <input type="text" value="${state.editReward.label}" oninput="handleEditRewardLabel(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-3 py-2 text-white text-sm focus:ring-2 focus:ring-yellow-500 focus:outline-none" />
+                                    <input type="number" value="${state.editReward.stamps}" oninput="handleEditRewardStamps(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-3 py-2 text-white text-sm focus:ring-2 focus:ring-yellow-500 focus:outline-none" />
+                                    <select onchange="handleEditRewardIcon(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-3 py-2 text-white text-sm focus:ring-2 focus:ring-yellow-500 focus:outline-none">
+                                        ${iconOptions2.map(ic => `<option value="${ic}" ${state.editReward.icon === ic ? 'selected' : ''}>${ic}</option>`).join('')}
+                                    </select>
+                                    <div class="flex gap-2">
+                                        <button type="submit" class="flex-1 py-2 bg-yellow-600 hover:bg-yellow-500 text-white rounded-xl text-sm font-bold">Simpan</button>
+                                        <button type="button" onclick="cancelEditReward()" class="flex-1 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-xl text-sm font-bold">Batal</button>
+                                    </div>
+                                </form>
+                                ` : `
+                                <div class="flex items-center gap-3">
+                                    <div class="bg-yellow-500/20 p-2 rounded-xl"><i data-lucide="${r.icon}" class="w-5 h-5 text-yellow-400"></i></div>
+                                    <div class="flex-1">
+                                        <p class="font-semibold text-white text-sm">${r.label}</p>
+                                        <p class="text-yellow-400 text-xs font-bold">${r.stamps} stempel</p>
+                                    </div>
+                                    <div class="flex gap-2">
+                                        <button onclick="startEditReward(${r.id})" class="p-2 bg-blue-600/20 text-blue-400 border border-blue-500/30 rounded-xl hover:bg-blue-600/30 transition-colors">
+                                            <i data-lucide="pencil" class="w-4 h-4"></i>
+                                        </button>
+                                        <button onclick="deleteReward(${r.id})" class="p-2 bg-red-500/10 text-red-400 border border-red-500/30 rounded-xl hover:bg-red-500/20 transition-colors">
+                                            <i data-lucide="trash-2" class="w-4 h-4"></i>
+                                        </button>
+                                    </div>
+                                </div>`}
+                            </div>`;
+                        }).join('');
+                        const pagination = totalRwdPages > 1 ? `
+                        <div class="flex items-center justify-between pt-1">
+                            <button onclick="rewardPrevPage()" ${rwdPage === 0 ? 'disabled' : ''} class="py-2 px-4 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-xl text-sm font-bold transition-colors">← Prev</button>
+                            <span class="text-slate-400 text-sm">${rwdPage + 1} / ${totalRwdPages}</span>
+                            <button onclick="rewardNextPage()" ${rwdPage >= totalRwdPages - 1 ? 'disabled' : ''} class="py-2 px-4 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-xl text-sm font-bold transition-colors">Next →</button>
+                        </div>` : '';
+                        return cards + pagination;
+                    })()}
+                </div>
+            </div>`;
+        }
+
+        // ---- MENU HISTORY ----
+        else if (menu === 'history') {
+            const PAGE_SIZE = 5;
+            let allHistory = getGlobalHistory();
+
+            if (state.adminHistorySearch) {
+                const q = state.adminHistorySearch.toLowerCase();
+                allHistory = allHistory.filter(h => (h.userName || '').toLowerCase().includes(q));
+            }
+
+            if (state.adminHistorySort === 'stamps_desc') allHistory = allHistory.slice().sort((a, b) => b.total - a.total);
+            else if (state.adminHistorySort === 'stamps_asc') allHistory = allHistory.slice().sort((a, b) => a.total - b.total);
+            else if (state.adminHistorySort === 'az') allHistory = allHistory.slice().sort((a, b) => (a.userName || '').localeCompare(b.userName || ''));
+            else if (state.adminHistorySort === 'za') allHistory = allHistory.slice().sort((a, b) => (b.userName || '').localeCompare(a.userName || ''));
+            // default: time desc (already sorted)
+
+            const totalPages = Math.ceil(allHistory.length / PAGE_SIZE);
+            const page = Math.min(state.adminHistoryPage, Math.max(0, totalPages - 1));
+            const paged = allHistory.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE);
+
+            content = `
+            <div class="space-y-4">
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 p-4">
+                    <p class="text-sm text-slate-400">Total Riwayat (30 hari terakhir)</p>
+                    <p class="text-2xl font-black text-white">${allHistory.length}</p>
+                </div>
+
+                <div class="flex gap-2">
+                    <div class="relative flex-1">
+                        <i data-lucide="search" class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500"></i>
+                        <input type="text" id="adminHistorySearchInput" placeholder="Cari nama member..." class="w-full bg-slate-800 border border-slate-600 rounded-xl pl-9 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" value="${state.adminHistorySearch || ''}" oninput="handleAdminHistorySearch(this.value)" />
+                    </div>
+                    <select onchange="handleAdminHistorySort(this.value)" class="bg-slate-800 border border-slate-600 rounded-xl px-3 py-2.5 text-sm text-white focus:ring-2 focus:ring-green-500 focus:outline-none">
+                        <option value="time"        ${state.adminHistorySort === 'time'        ? 'selected' : ''}>Terbaru</option>
+                        <option value="stamps_desc" ${state.adminHistorySort === 'stamps_desc' ? 'selected' : ''}>Stempel Terbanyak</option>
+                        <option value="stamps_asc"  ${state.adminHistorySort === 'stamps_asc'  ? 'selected' : ''}>Stempel Terendah</option>
+                        <option value="az"          ${state.adminHistorySort === 'az'          ? 'selected' : ''}>Nama A-Z</option>
+                        <option value="za"          ${state.adminHistorySort === 'za'          ? 'selected' : ''}>Nama Z-A</option>
+                    </select>
+                </div>
+
+                <div class="space-y-2">
+                    ${paged.length === 0 ? '<p class="text-center text-slate-500 py-10">Tidak ada riwayat ditemukan.</p>' :
+                        paged.map(h => `
+                        <div class="flex items-center justify-between bg-slate-800 p-3 rounded-xl border border-slate-700">
+                            <div>
+                                <p class="text-sm font-bold text-white">${h.userName || '-'}</p>
+                                <p class="text-xs text-slate-400">${h.date}</p>
+                                <p class="text-xs text-slate-500">Total: <span class="text-green-400 font-bold">${h.total}</span></p>
+                            </div>
+                            <span class="px-3 py-1.5 rounded-lg text-sm font-bold min-w-[48px] text-center ${h.change > 0 ? 'bg-green-500/20 text-green-300 border border-green-500/40' : 'bg-red-500/20 text-red-300 border border-red-500/40'}">
+                                ${h.change > 0 ? '+' : ''}${h.change}
+                            </span>
+                        </div>`).join('')
+                    }
+                </div>
+
+                ${totalPages > 1 ? `
+                <div class="flex items-center justify-between">
+                    <button onclick="adminPrevPage('adminHistory')" ${page === 0 ? 'disabled' : ''} class="py-2 px-4 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-xl text-sm font-bold transition-colors">← Sebelumnya</button>
+                    <span class="text-slate-400 text-sm">${page + 1} / ${totalPages}</span>
+                    <button onclick="adminNextPage('adminHistory')" ${page >= totalPages - 1 ? 'disabled' : ''} class="py-2 px-4 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-xl text-sm font-bold transition-colors">Selanjutnya →</button>
+                </div>` : ''}
+            </div>`;
+        }
+
+        // ---- MENU SETTING ----
+        else if (menu === 'setting') {
+            content = `
+            <div class="space-y-4">
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 p-4">
+                    <h2 class="text-sm font-bold text-white mb-1">Pengaturan Akun Admin</h2>
+                    <p class="text-xs text-slate-400 mb-4">Ubah username dan password untuk login admin. Kosongkan kolom password jika tidak ingin mengubah password.</p>
+                    <form onsubmit="saveSetting(event)" class="space-y-3">
+                        <div>
+                            <label class="block text-xs font-medium text-slate-400 mb-1">Username Baru</label>
+                            <input type="text" placeholder="Masukkan username baru" value="${state.settingUsername}" oninput="handleSettingUsername(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" />
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-slate-400 mb-1">Password Baru (opsional)</label>
+                            <input type="password" placeholder="Kosongkan jika tidak diubah" value="${state.settingPassword}" oninput="handleSettingPassword(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" />
+                        </div>
+                        <div>
+                            <label class="block text-xs font-medium text-slate-400 mb-1">Konfirmasi Password Baru</label>
+                            <input type="password" placeholder="Ulangi password baru" value="${state.settingConfirm}" oninput="handleSettingConfirm(this.value)" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:ring-2 focus:ring-green-500 focus:outline-none" />
+                        </div>
+                        ${state.settingMsg ? `<p class="text-sm ${state.settingMsg.includes('berhasil') ? 'text-green-400' : 'text-red-400'}">${state.settingMsg}</p>` : ''}
+                        <button type="submit" class="w-full bg-green-600 hover:bg-green-500 py-2.5 rounded-xl font-bold text-white transition-colors">Simpan Pengaturan</button>
+                    </form>
+                </div>
+
+                <div class="bg-slate-800 rounded-2xl border border-slate-700 p-4">
+                    <p class="text-xs text-slate-500">Username aktif: <span class="text-white font-bold">${adminCredentials.username}</span></p>
+                </div>
+            </div>`;
+        }
+
+        return `
+        <div class="flex-1 flex flex-col bg-slate-900 min-h-screen">
+            <!-- Header Admin -->
+            <div class="bg-slate-800 border-b border-slate-700 px-4 py-3 flex justify-between items-center sticky top-0 z-10">
+                <div class="flex items-center gap-3">
+                    <div class="bg-green-700 p-2 rounded-xl"><i data-lucide="shield" class="w-5 h-5 text-white"></i></div>
+                    <div>
+                        <h1 class="text-base font-bold text-white">Admin Z-TRONIK</h1>
+                        <p class="text-xs text-slate-400">${adminCredentials.username}</p>
+                    </div>
+                </div>
+                <div class="flex items-center gap-2">
+                    <span id="adminTimer" class="text-xs font-mono px-2 py-1 rounded-lg bg-slate-700 text-slate-400"></span>
+                    <button onclick="handleLogout()" class="flex items-center gap-1 bg-slate-700 hover:bg-slate-600 text-red-400 px-3 py-2 rounded-xl text-sm transition-colors">
+                        <i data-lucide="log-out" class="w-4 h-4"></i>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Admin Menu Nav -->
+            <div class="bg-slate-800 border-b border-slate-700 flex">
+                ${adminMenus.map(m => `
+                <button onclick="setAdminMenu('${m.id}')" class="flex-1 py-3 flex flex-col items-center gap-1 text-xs font-medium transition-all border-b-2 ${menu === m.id ? 'border-green-500 text-green-400' : 'border-transparent text-slate-500'}">
+                    <i data-lucide="${m.icon}" class="w-4 h-4"></i>${m.label}
+                </button>`).join('')}
+            </div>
+
+            <!-- Content -->
+            <div class="flex-1 overflow-y-auto p-4 pb-8">
+                ${content}
+            </div>
+
+            ${copyrightHTML()}
+        </div>`;
+    }
+
+    // ===================== RENDER MAIN =====================
+    function render() {
+        const activeId  = document.activeElement ? document.activeElement.id : null;
+        const activeTag = document.activeElement ? document.activeElement.tagName : null;
+        const selStart  = (activeTag === 'INPUT') ? document.activeElement.selectionStart : null;
+        const selEnd    = (activeTag === 'INPUT') ? document.activeElement.selectionEnd   : null;
+
+        let html;
+        if (state._restoringSession) {
+            html = `<div class="flex-1 flex flex-col items-center justify-center min-h-screen bg-slate-900">
+                <span class="loader w-10 h-10 mb-3"></span>
+                <p class="text-green-400 text-sm font-medium animate-pulse">Memuat sesi...</p>
+            </div>`;
+        } else if (!state.currentUser) {
+            html = renderLoginView();
+        } else {
+            html = renderMemberView();
+        }
+
+        document.getElementById('app').innerHTML = html;
+        lucide.createIcons();
+
+        const qrEl = document.getElementById('qrcode');
+        if (qrEl && state.currentUser) {
+            qrEl.innerHTML = '';
+            new QRCode(qrEl, {
+                text: state.currentUser.phone,
+                width: 160, height: 160,
+                colorDark: '#000000', colorLight: '#ffffff',
+                correctLevel: QRCode.CorrectLevel.H
+            });
+        }
+
+        if (activeId) {
+            const el = document.getElementById(activeId);
+            if (el && el.tagName === 'INPUT') {
+                el.focus();
+                try { el.setSelectionRange(selStart, selEnd); } catch(e) {}
+            }
+        }
+    }
+
+    // ===================== COPYRIGHT HTML =====================
+    function copyrightHTML() {
+        return `<div class="text-center py-3 text-xs font-medium">
+            <span class="text-green-500">&copy;</span>
+            <span class="text-slate-500"> ${new Date().getFullYear()} </span>
+            <span class="text-green-400 font-bold">Z-TRONIK</span>
+            <span class="text-slate-500"> &middot; All Rights Reserved.</span>
+        </div>`;
+    }
+
+    // ===================== INIT =====================
+    async function init() {
+        // Cek apakah ada session pending
+        const hasPendingSession = !!localStorage.getItem(SESSION_KEY);
+        restoreSession();
+        if (hasPendingSession) state._restoringSession = true;
+
+        render();
+
+        // Jika ada session pending, load users untuk restore
+        if (hasPendingSession && state._pendingMemberId) {
+            const usersResult = await apiCall('getUsers');
+            if (usersResult.success) state.users = usersResult.users || [];
+
+            // Restore member dari data users
+            const user = state.users.find(u => u.id === state._pendingMemberId);
+            if (user) {
+                state.currentUser = user;
+                state.activeMenu  = state._pendingMemberMenu || 'stamps';
+            } else {
+                // Coba minta langsung dari backend via loginMember
+                const res = await apiCall('loginMember', { input: state._pendingMemberId });
+                if (res.success && res.user) {
+                    state.currentUser = res.user;
+                    state.activeMenu  = state._pendingMemberMenu || 'stamps';
+                } else {
+                    localStorage.removeItem(SESSION_KEY);
+                }
+            }
+            state._pendingMemberId   = null;
+            state._pendingMemberMenu = null;
+        }
+
+        state._restoringSession = false;
+
+        // Load max_stamps dari settings
+        const settingsResult = await apiCall('getSettings');
+        if (settingsResult.success && settingsResult.settings) {
+            if (settingsResult.settings.max_stamps)
+                state.maxStamps = parseInt(settingsResult.settings.max_stamps) || 20;
+        }
+
+        // Load rewards dari backend
+        const rewardsResult = await apiCall('getRewards');
+        if (rewardsResult.success && rewardsResult.rewards && rewardsResult.rewards.length > 0) {
+            state.rewards = rewardsResult.rewards;
+        }
+
+        state._appReady = true;
+        render();
+    }
+
+    init();
+</script>
+</body>
+</html>
